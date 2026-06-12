@@ -23,6 +23,20 @@
 
 不需要在每台 Lightsail 实例里安装脚本，也不需要额外购买控制 VPS。
 
+## 如何部署到 AWS Lambda
+
+这个项目的部署方式不是在 AWS Lambda 控制台里手动创建函数、上传 zip，而是通过 **AWS CDK** 自动创建整套资源：
+
+- Lambda 函数
+- EventBridge 定时规则
+- SNS 邮件通知
+- Lambda 运行权限
+- CloudWatch Logs
+
+也就是说，执行 `npm run cdk -- deploy` 时，CDK 会把 `lambda/lightsail-dto-monitor.py` 打包并部署成 Lambda，同时把触发器和依赖资源一起建好。
+
+如果你只是想“把代码放进 Lambda”，理论上也可以手工创建这些资源，但这个仓库没有提供单独的控制台部署模板；当前推荐且默认支持的方式就是 **CDK 部署**。
+
 ## 前置条件
 
 你需要准备：
@@ -39,9 +53,52 @@ npm install
 npm run cdk -- bootstrap
 ```
 
+建议先确认 AWS 凭证和目标区域已经可用，例如：
+
+```bash
+aws sts get-caller-identity
+aws configure list
+```
+
+## 部署清单
+
+下面这份清单按“从 0 到可用”的顺序整理，适合第一次部署时逐项确认。
+
+- [ ] 准备一个能执行部署命令的环境，例如本地电脑、AWS CloudShell、CI 或临时 VPS
+- [ ] 确认这台机器已经安装 Node.js 20+、npm 和 AWS CLI
+- [ ] 配置好 AWS 凭证，并确认 `AWS_PROFILE` 或默认凭证可用
+- [ ] 确认 `AWS_DEFAULT_REGION` 与目标 Lightsail 实例所在区域一致
+- [ ] 在目标 AWS 账号/区域中执行过 `cdk bootstrap`
+- [ ] 运行 `npm install` 安装项目依赖
+- [ ] 给要托管的 Lightsail 实例打上 `AutoStop=true` 标签
+- [ ] 准备一个可收信的邮箱，用于接收 SNS 告警和周报
+- [ ] 首次部署时使用 `DRY_RUN=true` 执行 `npm run cdk -- deploy`
+- [ ] 打开邮箱，确认 AWS SNS 发来的订阅确认邮件
+- [ ] 到 AWS 控制台确认 Lambda、EventBridge、SNS 和 CloudWatch Logs 已创建
+- [ ] 观察 1 到 2 天，确认日志、告警和周报都符合预期
+- [ ] 确认无误后，用 `DRY_RUN=false` 再部署一次，正式启用自动停机
+
+可以直接参考下面这组最短命令：
+
+```bash
+export AWS_PROFILE=your-profile
+export AWS_DEFAULT_REGION=ap-southeast-1
+
+npm install
+npm run cdk -- bootstrap
+
+aws lightsail tag-resource \
+  --resource-name your-lightsail-instance-name \
+  --tags key=AutoStop,value=true
+
+NOTIFICATION_EMAIL=you@example.com \
+DRY_RUN=true \
+npm run cdk -- deploy
+```
+
 ## 给 Lightsail 实例打 tag
 
-默认只监控带有 `AutoStop=true` 的 Lightsail 实例。请先给你要管理的 2 台 Lightsail 打上这个 tag。
+默认只监控带有 `AutoStop=true` 的 Lightsail 实例。请先给你要管理的 Lightsail 打上这个 tag。
 
 可以在 AWS 控制台里操作，也可以用 AWS CLI：
 
@@ -54,6 +111,39 @@ aws lightsail tag-resource \
 如果你想使用别的 tag，可以在部署时配置 `TARGET_TAG_KEY` 和 `TARGET_TAG_VALUE`。
 
 ## 部署
+
+下面这组步骤就是完整的 “部署到 AWS Lambda” 流程。
+
+1. 安装依赖
+
+```bash
+npm install
+```
+
+2. 首次使用当前账号/区域时执行 bootstrap
+
+```bash
+npm run cdk -- bootstrap
+```
+
+3. 用 dry-run 模式部署到 Lambda
+
+```bash
+NOTIFICATION_EMAIL=you@example.com \
+DRY_RUN=true \
+npm run cdk -- deploy
+```
+
+4. 到邮箱里确认 SNS 订阅邮件
+
+如果不点击确认链接，Lambda 触发后的告警和周报都不会发到邮箱。
+
+5. 在 AWS 控制台确认资源是否创建成功
+
+- Lambda: `LightsailAutoStopStack-lightsail-dto-monitor`
+- EventBridge Rules: 每分钟巡检 + 每周报告
+- SNS Topic: 邮件通知主题
+- CloudWatch Logs: `/aws/lambda/LightsailAutoStopStack-lightsail-dto-monitor`
 
 第一次建议使用 `DRY_RUN=true`，先观察 1 到 2 天，确认日志和周报符合预期后再开启真正停机。
 
@@ -101,6 +191,19 @@ npm run cdk -- deploy
 ```
 
 正式模式下，当某台目标 Lightsail 的本月累计流量达到 `STOP_THRESHOLD_PERCENT` 后，Lambda 会先发送告警邮件，然后调用 Lightsail API 停止该实例。
+
+## 手动在 Lambda 控制台部署可以吗
+
+可以，但不推荐，因为你还需要自己额外完成这些配置：
+
+- 创建 Python 3.11 Lambda，并上传 `lambda/lightsail-dto-monitor.py`
+- 把 handler 设置为 `lightsail-dto-monitor.lambda_handler`
+- 配置环境变量，例如 `SNS_TOPIC_ARN`、`TARGET_TAG_KEY`、`DRY_RUN`
+- 给 Lambda 绑定 `lightsail:GetInstances`、`lightsail:GetInstance`、`lightsail:GetInstanceMetricData`、`lightsail:StopInstance` 和 `sns:Publish` 权限
+- 手工创建两个 EventBridge 规则来触发 Lambda
+- 手工创建 SNS Topic 和邮箱订阅
+
+所以如果你的目标只是把项目跑起来，直接用 CDK 部署会更省事，也更不容易漏权限或漏触发器。
 
 ## 周报口径
 
