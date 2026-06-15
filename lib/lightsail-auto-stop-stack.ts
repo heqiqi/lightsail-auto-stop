@@ -1,59 +1,101 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
-import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
-import { Effect } from 'aws-cdk-lib/aws-iam';
-import { CfnOutput } from 'aws-cdk-lib';
+import * as logs from 'aws-cdk-lib/aws-logs';
+
+export interface LightsailAutoStopStackProps extends cdk.StackProps {
+  readonly notificationEmail: string;
+  readonly targetTagKey?: string;
+  readonly targetTagValue?: string;
+  readonly stopThresholdPercent?: number;
+  readonly dryRun?: boolean;
+  readonly countBothDirections?: boolean;
+  readonly sendDryRunAlerts?: boolean;
+  readonly reportTimezone?: string;
+}
 
 export class LightsailAutoStopStack extends cdk.Stack {
-  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+  constructor(scope: Construct, id: string, props: LightsailAutoStopStackProps) {
     super(scope, id, props);
-    // create sns for notification
-    const snsTopic = new sns.Topic(this, 'Lightsail-quota-notificatoin');
 
-    const lambdaExecuteRole = new iam.Role(this, 'lightsail-execute-role', {
-      assumedBy: new iam.CompositePrincipal(new iam.ServicePrincipal("lambda.amazonaws.com")),
-      
+    const targetTagKey = props.targetTagKey ?? 'AutoStop';
+    const targetTagValue = props.targetTagValue ?? 'true';
+    const stopThresholdPercent = props.stopThresholdPercent ?? 100;
+    const dryRun = props.dryRun ?? true;
+    const countBothDirections = props.countBothDirections ?? true;
+    const sendDryRunAlerts = props.sendDryRunAlerts ?? false;
+    const reportTimezone = props.reportTimezone ?? 'Asia/Shanghai';
+
+    const snsTopic = new sns.Topic(this, 'LightsailQuotaNotification');
+    snsTopic.addSubscription(new subscriptions.EmailSubscription(props.notificationEmail));
+
+    const functionName = `${this.stackName}-lightsail-dto-monitor`;
+
+    new logs.LogGroup(this, 'LightsailDtoMonitorLogGroup', {
+      logGroupName: `/aws/lambda/${functionName}`,
+      retention: logs.RetentionDays.TWO_WEEKS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
-    lambdaExecuteRole.addToPolicy(
-      new iam.PolicyStatement({
-        effect: Effect.ALLOW,
-        resources: ['*'],
-        actions: [            
-          'lightsail:GetInstanceMetricData',
-          'lightsail:GetInstance',
-          'lightsail:StopInstance',
-          'lightsail:GetInstances'
-        ]
-      })
-    );
-
-    const LightSailDtoMonitorLambda = new lambda.Function(this, 'Lightsail-dto-monitor', {
-      runtime: lambda.Runtime.PYTHON_3_11,    // execution environment
-      code: lambda.Code.fromAsset('lambda'),  // code loaded from "lambda" directory
+    const lightsailDtoMonitorLambda = new lambda.Function(this, 'LightsailDtoMonitor', {
+      functionName,
+      runtime: lambda.Runtime.PYTHON_3_11,
+      code: lambda.Code.fromAsset('lambda'),
       handler: 'lightsail-dto-monitor.lambda_handler',
-      memorySize: 1024,
-      timeout: cdk.Duration.seconds(300),
-      role: lambdaExecuteRole,
+      memorySize: 512,
+      timeout: cdk.Duration.seconds(60),
       environment: {
-        SNS_TOPIC: snsTopic.topicArn
+        SNS_TOPIC_ARN: snsTopic.topicArn,
+        TARGET_TAG_KEY: targetTagKey,
+        TARGET_TAG_VALUE: targetTagValue,
+        STOP_THRESHOLD_PERCENT: stopThresholdPercent.toString(),
+        DRY_RUN: dryRun.toString(),
+        COUNT_BOTH_DIRECTIONS: countBothDirections.toString(),
+        SEND_DRY_RUN_ALERTS: sendDryRunAlerts.toString(),
+        REPORT_TIMEZONE: reportTimezone,
       }
     });
 
-    snsTopic.grantPublish(LightSailDtoMonitorLambda);
+    lightsailDtoMonitorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        resources: ['*'],
+        actions: [
+          'lightsail:GetInstanceMetricData',
+          'lightsail:GetInstance',
+          'lightsail:GetInstances',
+          'lightsail:StopInstance',
+        ],
+      })
+    );
 
-    new events.Rule(this, 'monitor-lightsail-cronjob', {
-      schedule: events.Schedule.cron({ minute: '0' }), // Trigger  every min
-      targets: [new targets.LambdaFunction(LightSailDtoMonitorLambda)],
+    snsTopic.grantPublish(lightsailDtoMonitorLambda);
+
+    new events.Rule(this, 'MonitorLightsailEveryMinute', {
+      schedule: events.Schedule.rate(cdk.Duration.minutes(1)),
+      targets: [
+        new targets.LambdaFunction(lightsailDtoMonitorLambda, {
+          event: events.RuleTargetInput.fromObject({ action: 'enforce' }),
+        }),
+      ],
     });
 
-    new CfnOutput(this, 'LambdaFunc', { value: LightSailDtoMonitorLambda.functionArn });
-    new CfnOutput(this, 'SNSTopic', { value: snsTopic.topicName });
+    new events.Rule(this, 'WeeklyLightsailTrafficReport', {
+      // EventBridge cron uses UTC. 01:00 UTC is 09:00 in Asia/Shanghai.
+      schedule: events.Schedule.cron({ minute: '0', hour: '1', weekDay: 'SUN' }),
+      targets: [
+        new targets.LambdaFunction(lightsailDtoMonitorLambda, {
+          event: events.RuleTargetInput.fromObject({ action: 'weekly-report' }),
+        }),
+      ],
+    });
 
+    new cdk.CfnOutput(this, 'LambdaFunc', { value: lightsailDtoMonitorLambda.functionArn });
+    new cdk.CfnOutput(this, 'SNSTopicArn', { value: snsTopic.topicArn });
+    new cdk.CfnOutput(this, 'TargetTag', { value: `${targetTagKey}=${targetTagValue}` });
   }
 }
