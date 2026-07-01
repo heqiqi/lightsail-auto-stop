@@ -236,6 +236,31 @@ def build_weekly_report(success_summaries, failed_summaries, now):
     return "\n".join(lines).strip()
 
 
+def build_enforce_failure_message(failed_instances, processed, now):
+    lines = [
+        "Lightsail 流量巡检失败告警",
+        "",
+        f"生成时间: {format_datetime(now)}",
+        f"目标标签: {TARGET_TAG_KEY}={TARGET_TAG_VALUE}",
+        f"本次检查实例数: {processed}",
+        f"处理失败实例数: {len(failed_instances)}",
+        "",
+        "以下实例在本次巡检中处理失败，可能未能按预期停机，请及时排查，避免产生超额费用：",
+        "",
+    ]
+
+    for failed in failed_instances:
+        lines.extend(
+            [
+                f"实例: {failed['name']}",
+                f"错误: {failed['error']}",
+                "",
+            ]
+        )
+
+    return "\n".join(lines).strip()
+
+
 def stop_instance(instance_name):
     lightsail.stop_instance(instanceName=instance_name, force=True)
 
@@ -244,7 +269,7 @@ def enforce_limits():
     now = utc_now()
     processed = 0
     actions = 0
-    failures = 0
+    failed_instances = []
 
     for instance in list_target_instances():
         processed += 1
@@ -282,10 +307,19 @@ def enforce_limits():
             actions += 1
             log_event("WARNING", "instance stopped after traffic threshold exceeded", instance=instance_name)
         except Exception as exc:
-            failures += 1
+            failed_instances.append({"name": instance_name, "error": str(exc)})
             log_event("ERROR", "failed to process instance", instance=instance_name, error=str(exc))
 
-    return {"processed": processed, "actions": actions, "failures": failures}
+    if failed_instances:
+        try:
+            publish_notification(
+                "Lightsail Traffic Enforcement Failure",
+                build_enforce_failure_message(failed_instances, processed, now),
+            )
+        except Exception as exc:
+            log_event("ERROR", "failed to publish enforcement failure notification", error=str(exc))
+
+    return {"processed": processed, "actions": actions, "failures": len(failed_instances)}
 
 
 def send_weekly_report():
