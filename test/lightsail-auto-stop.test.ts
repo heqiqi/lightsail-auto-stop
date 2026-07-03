@@ -1,5 +1,5 @@
 import * as cdk from 'aws-cdk-lib';
-import { Template } from 'aws-cdk-lib/assertions';
+import { Match, Template } from 'aws-cdk-lib/assertions';
 import { LightsailAutoStopStack } from '../lib/lightsail-auto-stop-stack';
 
 describe('LightsailAutoStopStack', () => {
@@ -39,6 +39,43 @@ describe('LightsailAutoStopStack', () => {
     template.hasResourceProperties('AWS::SNS::Subscription', {
       Protocol: 'email',
       Endpoint: 'ops@example.com',
+    });
+  });
+
+  test('grants read-only Lightsail permissions in a separate policy statement', () => {
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: [
+              'lightsail:GetInstanceMetricData',
+              'lightsail:GetInstance',
+              'lightsail:GetInstances',
+            ],
+            Effect: 'Allow',
+            Resource: '*',
+          }),
+        ]),
+      },
+    });
+  });
+
+  test('grants StopInstance with aws:RequestedRegion condition', () => {
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: 'lightsail:StopInstance',
+            Effect: 'Allow',
+            Resource: '*',
+            Condition: {
+              StringEquals: {
+                'aws:RequestedRegion': { Ref: 'AWS::Region' },
+              },
+            },
+          }),
+        ]),
+      },
     });
   });
 

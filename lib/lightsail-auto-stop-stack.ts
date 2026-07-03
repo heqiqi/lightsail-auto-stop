@@ -61,6 +61,7 @@ export class LightsailAutoStopStack extends cdk.Stack {
       }
     });
 
+    // Read-only Lightsail permissions: low risk, needed to discover and inspect instances
     lightsailDtoMonitorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         resources: ['*'],
@@ -68,8 +69,24 @@ export class LightsailAutoStopStack extends cdk.Stack {
           'lightsail:GetInstanceMetricData',
           'lightsail:GetInstance',
           'lightsail:GetInstances',
+        ],
+      })
+    );
+
+    // Write permission: StopInstance requires resources: '*' because Lightsail does not
+    // support ARN-based resource restrictions. We limit the blast radius by restricting
+    // the action to the current deployment region via aws:RequestedRegion.
+    lightsailDtoMonitorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        resources: ['*'],
+        actions: [
           'lightsail:StopInstance',
         ],
+        conditions: {
+          StringEquals: {
+            'aws:RequestedRegion': this.region,
+          },
+        },
       })
     );
 
